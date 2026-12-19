@@ -1,11 +1,6 @@
-<div align="center">
+# Al Nahda Street 3D
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+Interactive 3D neighborhood viewer and Godot 4 modular asset studio for Al Nahda 2, Dubai.
 
-  <h1>Built with AI Studio</h2>
-
-  <p>The fastest path from prompt to production with Gemini.</p>
-
-  <a href="https://aistudio.google.com/apps">Start building</a>
-
-</div>
+- **Are you a human?** Read [HUMAN.md](./HUMAN.md) for a quick overview of the project structure, UI components, and Godot generator.
+- **Are you an AI agent?** Read [AGENTS.md](./AGENTS.md) for the OOP plugin rules, folder map, and step-by-step recipes to add buildings or streets.

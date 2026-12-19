@@ -1,0 +1,1046 @@
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import type { LightingPreset } from '../scene/core/types';
+import type { BaseTerrainWorldModule } from '../scene/worlds/BaseTerrainWorldModule';
+import type { RoadPickResult } from '../scene/worlds/types';
+import { SceneLoadingBadge } from './SceneLoadingBadge';
+import { GeometryPool } from '../scene/core/GeometryPool';
+import { createBaseTextures } from '../scene/materials/BaseTextureLibrary';
+import { createBaseMaterialPalette } from '../scene/materials/BaseMaterialPalette';
+import { VehicleFactory, type VehicleVariant } from '../scene/kits/VehicleFactory';
+import {
+  CarGlbLibrary,
+  modeToGlbTier,
+  type VehicleGlbStatus,
+  type VehicleModelMode,
+} from '../scene/kits/CarGlbLibrary';
+import {
+  computeChaseCamera,
+  stepDriveController,
+  type DriveState,
+} from '../scene/character/DriveController';
+import {
+  buildTerrainTrafficLanes,
+  createTerrainDriveSpawn,
+  TerrainTrafficSimulator,
+} from '../scene/worlds/roads/TerrainTrafficSimulator';
+import type { ViewportFpsStats } from './FpsCounterHud';
+
+export interface TerrainWorldViewportHandle {
+  flyToPreset: (presetId: string) => void;
+  enterDriveMode: () => void;
+  setVirtualKey: (code: string, pressed: boolean) => void;
+  clearVirtualKeys: () => void;
+}
+
+interface TerrainWorldViewportProps {
+  worldModule: BaseTerrainWorldModule;
+  lightingPreset: LightingPreset;
+  verticalScale: number;
+  showRadiusRing: boolean;
+  driveMode: boolean;
+  trafficEnabled: boolean;
+  vehicleModelMode: VehicleModelMode;
+  showFps: boolean;
+  onFpsUpdate?: (stats: ViewportFpsStats) => void;
+  onVehicleGlbStatusChange?: (status: VehicleGlbStatus) => void;
+  onSelectRoad: (pick: RoadPickResult | null) => void;
+}
+
+interface LightingConfig {
+  skyHex: number;
+  fogHex: number;
+  fogDensity: number;
+  sunColor: number;
+  sunIntensity: number;
+  sunPos: [number, number, number];
+  hemiSky: number;
+  hemiGround: number;
+  hemiIntensity: number;
+  exposure: number;
+}
+
+const TERRAIN_LIGHTING: Record<LightingPreset, LightingConfig> = {
+  noon: {
+    skyHex: 0x8ec5ea,
+    fogHex: 0xa7cfe6,
+    fogDensity: 0.00014,
+    sunColor: 0xfff4d9,
+    sunIntensity: 1.75,
+    sunPos: [1400, 1750, 950],
+    hemiSky: 0x8ac4ee,
+    hemiGround: 0x2c3c22,
+    hemiIntensity: 0.72,
+    exposure: 1.02,
+  },
+  sunset: {
+    skyHex: 0xd47d4e,
+    fogHex: 0xc98057,
+    fogDensity: 0.00020,
+    sunColor: 0xff9a4d,
+    sunIntensity: 1.85,
+    sunPos: [-1900, 520, 900],
+    hemiSky: 0xe89968,
+    hemiGround: 0x2d241c,
+    hemiIntensity: 0.65,
+    exposure: 0.98,
+  },
+  night: {
+    skyHex: 0x0b1628,
+    fogHex: 0x0e1b30,
+    fogDensity: 0.00024,
+    sunColor: 0x8cb8ff,
+    sunIntensity: 0.65,
+    sunPos: [-900, 1400, -1100],
+    hemiSky: 0x324f78,
+    hemiGround: 0x0e1711,
+    hemiIntensity: 0.55,
+    exposure: 0.96,
+  },
+};
+
+function detectSoftwareWebGL(): boolean {
+  try {
+    const gl = document.createElement('canvas').getContext('webgl2');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param));
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return false;
+  }
+}
+
+export const TerrainWorldViewport = forwardRef<
+  TerrainWorldViewportHandle,
+  TerrainWorldViewportProps
+>(function TerrainWorldViewport(
+  {
+    worldModule,
+    lightingPreset,
+    verticalScale,
+    showRadiusRing,
+    driveMode,
+    trafficEnabled,
+    vehicleModelMode,
+    showFps,
+    onFpsUpdate,
+    onVehicleGlbStatusChange,
+    onSelectRoad,
+  },
+  ref,
+) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [loadState, setLoadState] = useState<{ ready: boolean; percent: number; detail: string }>({
+    ready: false,
+    percent: 34,
+    detail: 'Rendering 3D elevation terrain',
+  });
+  const onSelectRoadRef = useRef(onSelectRoad);
+  onSelectRoadRef.current = onSelectRoad;
+  const onVehicleGlbStatusChangeRef = useRef(onVehicleGlbStatusChange);
+  onVehicleGlbStatusChangeRef.current = onVehicleGlbStatusChange;
+  const onFpsUpdateRef = useRef(onFpsUpdate);
+  onFpsUpdateRef.current = onFpsUpdate;
+  const showFpsRef = useRef(showFps);
+  showFpsRef.current = showFps;
+  const driveModeRef = useRef(driveMode);
+  driveModeRef.current = driveMode;
+  const trafficEnabledRef = useRef(trafficEnabled);
+  trafficEnabledRef.current = trafficEnabled;
+
+  const actionsRef = useRef<{
+    flyToPreset: (presetId: string) => void;
+    applyLighting: (preset: LightingPreset) => void;
+    setVerticalScale: (scale: number) => void;
+    setRadiusRingVisible: (visible: boolean) => void;
+    enterDriveMode: () => void;
+    setDriveModeVisible: (visible: boolean) => void;
+    setVirtualKey: (code: string, pressed: boolean) => void;
+    clearVirtualKeys: () => void;
+    setTrafficEnabled: (enabled: boolean) => void;
+    setVehicleModelMode: (mode: VehicleModelMode) => void;
+    refreshFpsLoop: () => void;
+  } | null>(null);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      flyToPreset: (presetId: string) => {
+        actionsRef.current?.flyToPreset(presetId);
+      },
+      enterDriveMode: () => {
+        actionsRef.current?.enterDriveMode();
+      },
+      setVirtualKey: (code: string, pressed: boolean) => {
+        actionsRef.current?.setVirtualKey(code, pressed);
+      },
+      clearVirtualKeys: () => {
+        actionsRef.current?.clearVirtualKeys();
+      },
+    }),
+    [],
+  );
+
+  // Mount Three.js WebGLRenderer & world once per worldModule
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const isSoftwareGl = detectSoftwareWebGL();
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: !isSoftwareGl,
+      powerPreference: 'high-performance',
+    });
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.06;
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    const width = Math.max(1, container.clientWidth);
+    const height = Math.max(1, container.clientHeight);
+    renderer.setSize(width, height);
+    container.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const fog = new THREE.FogExp2(0xbad9eb, 0.00018);
+    scene.fog = fog;
+    scene.background = new THREE.Color(0xaad6f2);
+
+    // Studio PMREM reflection environment for copper/gold temple roofs & water sheen
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const envTarget = pmrem.fromScene(new RoomEnvironment(), 0.04);
+    scene.environment = envTarget.texture;
+    pmrem.dispose();
+
+    const camera = new THREE.PerspectiveCamera(46, width / height, 2, 12000);
+    const initialPreset =
+      worldModule.descriptor.presets.find(
+        (p) => p.id === worldModule.descriptor.defaultPresetId,
+      ) ?? worldModule.descriptor.presets[0];
+
+    camera.position.set(
+      initialPreset.position.x,
+      initialPreset.position.y,
+      initialPreset.position.z,
+    );
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.target.set(initialPreset.target.x, initialPreset.target.y, initialPreset.target.z);
+    controls.enableDamping = !isSoftwareGl;
+    controls.dampingFactor = 0.08;
+    controls.maxPolarAngle = Math.PI * 0.485;
+    controls.minDistance = 45;
+    controls.maxDistance = 4200;
+    controls.update();
+
+    // Balanced warm/cool lighting rig
+    const hemiLight = new THREE.HemisphereLight(0x9cd1f5, 0x4b5c3b, 1.05);
+    scene.add(hemiLight);
+
+    const sunLight = new THREE.DirectionalLight(0xfff5df, 2.35);
+    sunLight.position.set(1400, 1850, 950);
+    if (!isSoftwareGl) {
+      sunLight.castShadow = true;
+      sunLight.shadow.mapSize.set(2048, 2048);
+      sunLight.shadow.camera.near = 200;
+      sunLight.shadow.camera.far = 5200;
+      sunLight.shadow.camera.left = -1600;
+      sunLight.shadow.camera.right = 1600;
+      sunLight.shadow.camera.top = 1600;
+      sunLight.shadow.camera.bottom = -1600;
+      sunLight.shadow.bias = -0.0005;
+      sunLight.shadow.normalBias = 0.04;
+    }
+    scene.add(sunLight);
+
+    setLoadState({
+      ready: false,
+      percent: 34,
+      detail: 'Rendering 3D elevation terrain',
+    });
+
+    const maxAnisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+    const progressiveWorld = worldModule.buildWorldProgressive(maxAnisotropy, verticalScale);
+    const builtWorld = progressiveWorld.built;
+    builtWorld.setRadiusRingVisible(showRadiusRing);
+    scene.add(builtWorld.root);
+
+    // Selection marker pin for clicked road inspection
+    const markerGroup = new THREE.Group();
+    markerGroup.visible = false;
+    const pinMat = new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      emissive: 0xf59e0b,
+      emissiveIntensity: 0.45,
+      roughness: 0.3,
+    });
+    const pinRingGeo = new THREE.RingGeometry(6, 9, 24);
+    pinRingGeo.rotateX(-Math.PI / 2);
+    const pinRing = new THREE.Mesh(pinRingGeo, pinMat);
+    pinRing.position.y = 1.4;
+    const pinStemGeo = new THREE.CylinderGeometry(1.0, 0.3, 18, 10);
+    const pinStem = new THREE.Mesh(pinStemGeo, pinMat);
+    pinStem.position.y = 10.5;
+    const pinOrbGeo = new THREE.SphereGeometry(2.6, 12, 10);
+    const pinOrb = new THREE.Mesh(pinOrbGeo, pinMat);
+    pinOrb.position.y = 20.5;
+    markerGroup.add(pinRing, pinStem, pinOrb);
+    scene.add(markerGroup);
+
+    // Kerala Left-Hand Traffic (LHT) & Drivable Car subsystem (shares 3D / GLB / GLB HD models!)
+    const vehicleTextures = createBaseTextures(maxAnisotropy);
+    const vehicleMats = createBaseMaterialPalette(vehicleTextures);
+    const vehiclePool = new GeometryPool();
+    const carGlbLibrary = new CarGlbLibrary();
+    carGlbLibrary.setMode(vehicleModelMode);
+    const vehicleFactory = new VehicleFactory(vehicleMats, vehiclePool, carGlbLibrary);
+
+    const keralaLanes = buildTerrainTrafficLanes(
+      worldModule.osmData,
+      worldModule.resolveRoad,
+      'LHT',
+    );
+    let currentReliefScale = verticalScale;
+    let isNightActive = lightingPreset === 'night';
+
+    // Helper: radial glow texture for headlight beams & brake halos
+    const makeBeamTex = (inner: string, mid: string, outer: string, cy = 112): THREE.CanvasTexture => {
+      const c = document.createElement('canvas');
+      c.width = 128;
+      c.height = 128;
+      const g = c.getContext('2d')!;
+      const grad = g.createRadialGradient(64, cy, 4, 64, cy === 64 ? 64 : 54, 62);
+      grad.addColorStop(0.0, inner);
+      grad.addColorStop(0.45, mid);
+      grad.addColorStop(1.0, outer);
+      g.fillStyle = grad;
+      g.fillRect(0, 0, 128, 128);
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.needsUpdate = true;
+      return tex;
+    };
+
+    const headBeamTex = makeBeamTex(
+      'rgba(255, 250, 232, 0.62)',
+      'rgba(255, 242, 208, 0.22)',
+      'rgba(255, 235, 190, 0.0)',
+      112,
+    );
+    const headBeamMat = new THREE.MeshBasicMaterial({
+      map: headBeamTex,
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -6,
+    });
+    const brakeHaloTex = makeBeamTex(
+      'rgba(255, 36, 36, 0.95)',
+      'rgba(255, 16, 24, 0.45)',
+      'rgba(255, 0, 0, 0.0)',
+      64,
+    );
+    const brakeHaloMat = new THREE.MeshBasicMaterial({
+      map: brakeHaloTex,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+
+    // Player-drivable car on Kerala left-hand roads
+    const playerCarRoot = vehicleFactory.createVehicle('sedan_white');
+    playerCarRoot.name = 'KeralaPlayerCar';
+    playerCarRoot.visible = driveModeRef.current;
+    scene.add(playerCarRoot);
+
+    const playerBrakeHalos = new THREE.Group();
+    for (const sx of [-0.62, 0.62]) {
+      const halo = new THREE.Mesh(vehiclePool.plane(0.56, 0.34), brakeHaloMat);
+      halo.position.set(sx, 0.85, -2.38);
+      halo.renderOrder = 8;
+      playerBrakeHalos.add(halo);
+    }
+    playerBrakeHalos.visible = false;
+    playerCarRoot.add(playerBrakeHalos);
+
+    const playerHeadlights = new THREE.Group();
+    for (const sx of [-0.62, 0.62]) {
+      const beam = new THREE.Mesh(vehiclePool.plane(2.4, 11.5), headBeamMat);
+      beam.rotation.x = -Math.PI / 2;
+      beam.position.set(sx, 0.08, 7.4);
+      beam.renderOrder = 6;
+      playerHeadlights.add(beam);
+    }
+    const playerHeadPoint = new THREE.PointLight(0xfff4d6, 22, 28, 1.5);
+    playerHeadPoint.position.set(0, 1.1, 6.4);
+    playerHeadlights.add(playerHeadPoint);
+    playerHeadlights.visible = false;
+    playerCarRoot.add(playerHeadlights);
+
+    let playerCarWheels: THREE.Object3D[] = [];
+    const collectWheels = (rootObj: THREE.Object3D): THREE.Object3D[] => {
+      const list: THREE.Object3D[] = [];
+      rootObj.traverse((o) => {
+        if (o.userData.isTrafficWheel) list.push(o);
+      });
+      return list;
+    };
+    playerCarWheels = collectWheels(playerCarRoot);
+
+    let driveState: DriveState = createTerrainDriveSpawn(
+      keralaLanes,
+      worldModule.terrain,
+      currentReliefScale,
+    );
+
+    const sampleRoadY = (x: number, z: number): number => {
+      const roadPick = worldModule.pickRoadAt(x, z, 10);
+      const lift = roadPick ? roadPick.spec.surfaceLiftMeters + 0.02 : 0.45;
+      return worldModule.terrain.sampleHeightMeters(x, z, currentReliefScale) + lift;
+    };
+
+    const syncPlayerCar = () => {
+      const fwdX = Math.sin(driveState.yaw);
+      const fwdZ = Math.cos(driveState.yaw);
+      const yF = sampleRoadY(driveState.x + fwdX * 1.8, driveState.z + fwdZ * 1.8);
+      const yB = sampleRoadY(driveState.x - fwdX * 1.8, driveState.z - fwdZ * 1.8);
+      const pitch = -Math.atan2(yF - yB, 3.6);
+      playerCarRoot.position.set(driveState.x, driveState.y, driveState.z);
+      playerCarRoot.rotation.order = 'YXZ';
+      playerCarRoot.rotation.set(pitch, driveState.yaw, 0);
+      for (let i = 0; i < playerCarWheels.length; i++) {
+        playerCarWheels[i].rotation.x = driveState.wheelAngle;
+      }
+      playerBrakeHalos.visible = driveModeRef.current && driveState.braking;
+      playerHeadlights.visible = driveModeRef.current && isNightActive;
+    };
+    syncPlayerCar();
+
+    // Autonomous Kerala Left-Hand Traffic fleet (lazily built on first Traffic toggle)
+    const trafficGroup = new THREE.Group();
+    trafficGroup.name = 'KeralaLhtTrafficFleet';
+    trafficGroup.visible = false;
+    scene.add(trafficGroup);
+
+    interface RenderedTerrainVehicle {
+      root: THREE.Group;
+      wheels: THREE.Object3D[];
+      headBeams: THREE.Group;
+    }
+    let trafficSim: TerrainTrafficSimulator | null = null;
+    let renderedTraffic: RenderedTerrainVehicle[] = [];
+
+    const ensureTrafficReady = () => {
+      if (trafficSim) return;
+      trafficSim = new TerrainTrafficSimulator(keralaLanes, worldModule.terrain, currentReliefScale, {
+        vehicleCount: 36,
+        seed: 20261216,
+      });
+      renderedTraffic = [];
+      for (const agent of trafficSim.agents) {
+        const root =
+          agent.kind === 'rta_bus'
+            ? vehicleFactory.createRtaBus()
+            : agent.kind === 'hiace_van'
+              ? vehicleFactory.createHiAceVan()
+              : agent.kind === 'dubai_taxi'
+                ? vehicleFactory.createDubaiTaxi()
+                : vehicleFactory.createVehicle(agent.kind as VehicleVariant);
+        root.rotation.order = 'YXZ';
+        const headBeams = new THREE.Group();
+        const beamLen = agent.kind === 'rta_bus' ? 10.5 : 8.2;
+        const beamW = agent.kind === 'rta_bus' ? 3.2 : 2.6;
+        const beam = new THREE.Mesh(vehiclePool.plane(beamW, beamLen), headBeamMat);
+        beam.rotation.x = -Math.PI / 2;
+        beam.position.set(0, 0.08, agent.length * 0.5 + beamLen * 0.42);
+        beam.renderOrder = 6;
+        headBeams.add(beam);
+        headBeams.visible = isNightActive;
+        root.add(headBeams);
+        root.position.set(agent.x, agent.y, agent.z);
+        root.rotation.set(agent.pitch, agent.yaw, 0);
+        trafficGroup.add(root);
+        renderedTraffic.push({ root, wheels: collectWheels(root), headBeams });
+      }
+    };
+
+    const syncTrafficMeshes = () => {
+      if (!trafficSim) return;
+      const agents = trafficSim.agents;
+      for (let i = 0; i < agents.length; i++) {
+        const a = agents[i];
+        const rv = renderedTraffic[i];
+        if (!rv) continue;
+        rv.root.position.set(a.x, a.y, a.z);
+        rv.root.rotation.set(a.pitch, a.yaw, 0);
+        for (let w = 0; w < rv.wheels.length; w++) {
+          rv.wheels[w].rotation.x = a.wheelAngle;
+        }
+      }
+    };
+
+    const pressedKeys = new Set<string>();
+    const virtualKeys = new Set<string>();
+    const isKeyDown = (code: string) => pressedKeys.has(code) || virtualKeys.has(code);
+    const hasAnyDriveKey = () => pressedKeys.size > 0 || virtualKeys.size > 0;
+    const driveKeys = new Set([
+      'KeyW',
+      'KeyA',
+      'KeyS',
+      'KeyD',
+      'ArrowUp',
+      'ArrowDown',
+      'ArrowLeft',
+      'ArrowRight',
+      'ShiftLeft',
+      'ShiftRight',
+      'Space',
+    ]);
+
+    // Pre-allocated transition & raycast scratch objects (zero GC in loop)
+    const desiredCamPos = new THREE.Vector3();
+    const desiredTarget = new THREE.Vector3();
+    let transitioning = false;
+    let lastFrameTime = performance.now();
+    let frameId = 0;
+    let renderBusy = false;
+    let renderDirty = false;
+    let disposed = false;
+    let streamCompleted = false;
+    let readyNotified = false;
+
+    const afterDraw = (cb: () => void) => {
+      const gl = renderer.getContext() as WebGL2RenderingContext;
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      const poll = () => {
+        if (disposed) return;
+        const status = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        if (status === gl.UNSIGNALED) {
+          frameId = window.setTimeout(poll, 5);
+        } else {
+          if (sync) gl.deleteSync(sync);
+          frameId = window.setTimeout(cb, 70);
+        }
+      };
+      frameId = window.setTimeout(poll, 5);
+    };
+
+    let fpsWindowStart = performance.now();
+    let fpsFrameCount = 0;
+    let lastFpsFrameAt = 0;
+    let lastFpsEmitAt = 0;
+    let smoothedFps = 0;
+
+    const requestRender = () => {
+      if (disposed) return;
+      if (renderBusy) {
+        renderDirty = true;
+        return;
+      }
+      renderBusy = true;
+      frameId = requestAnimationFrame(() => {
+        if (disposed) return;
+        renderDirty = false;
+        const now = performance.now();
+        const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameTime) / 1000));
+        lastFrameTime = now;
+
+        if (driveModeRef.current) {
+          const throttle =
+            (isKeyDown('KeyW') || isKeyDown('ArrowUp') ? 1 : 0) -
+            (isKeyDown('KeyS') || isKeyDown('ArrowDown') ? 1 : 0);
+          const steer =
+            (isKeyDown('KeyD') || isKeyDown('ArrowRight') ? 1 : 0) -
+            (isKeyDown('KeyA') || isKeyDown('ArrowLeft') ? 1 : 0);
+          const boost = isKeyDown('ShiftLeft') || isKeyDown('ShiftRight');
+          const handbrake = isKeyDown('Space');
+          const brakingNow = handbrake || throttle < -0.05;
+
+          if (
+            throttle !== 0 ||
+            steer !== 0 ||
+            handbrake ||
+            Math.abs(driveState.speed) > 0.03 ||
+            driveState.braking !== brakingNow
+          ) {
+            transitioning = false;
+            const prevX = driveState.x;
+            const prevY = driveState.y;
+            const prevZ = driveState.z;
+            const groundY = sampleRoadY(driveState.x, driveState.z);
+            driveState = stepDriveController(
+              driveState,
+              { throttle, steer, handbrake, boost },
+              dt,
+              [],
+              groundY,
+            );
+            syncPlayerCar();
+
+            const chase = computeChaseCamera(driveState);
+            camera.position.x += driveState.x - prevX;
+            camera.position.y += driveState.y - prevY;
+            camera.position.z += driveState.z - prevZ;
+            const camBlend = 1 - Math.exp(-5.2 * dt);
+            camera.position.x += (chase.position.x - camera.position.x) * camBlend;
+            camera.position.y += (chase.position.y - camera.position.y) * camBlend;
+            camera.position.z += (chase.position.z - camera.position.z) * camBlend;
+            controls.target.set(chase.target.x, chase.target.y, chase.target.z);
+
+            if (hasAnyDriveKey() || Math.abs(driveState.speed) > 0.03) {
+              renderDirty = true;
+            }
+          }
+        }
+
+        if (trafficEnabledRef.current && trafficSim) {
+          trafficSim.step(dt, worldModule.terrain, currentReliefScale, {
+            x: driveState.x,
+            z: driveState.z,
+            active: driveModeRef.current,
+          });
+          syncTrafficMeshes();
+          renderDirty = true;
+        }
+
+        if (transitioning) {
+          const alpha = isSoftwareGl ? 1 : 1 - Math.exp(-6.5 * dt);
+          camera.position.lerp(desiredCamPos, alpha);
+          controls.target.lerp(desiredTarget, alpha);
+          if (
+            camera.position.distanceTo(desiredCamPos) < 0.8 &&
+            controls.target.distanceTo(desiredTarget) < 0.8
+          ) {
+            camera.position.copy(desiredCamPos);
+            controls.target.copy(desiredTarget);
+            transitioning = false;
+          } else {
+            renderDirty = true;
+          }
+        }
+
+        const dampedChanged = controls.update();
+        if (dampedChanged && !isSoftwareGl) {
+          renderDirty = true;
+        }
+
+        const paintedWithCompleteScene = streamCompleted;
+        const renderStart = performance.now();
+        renderer.render(scene, camera);
+        const frameMs = performance.now() - renderStart;
+
+        if (lastFpsFrameAt > 0 && now - lastFpsFrameAt > 400) {
+          fpsWindowStart = now;
+          fpsFrameCount = 0;
+        }
+        lastFpsFrameAt = now;
+        fpsFrameCount += 1;
+        const elapsed = now - fpsWindowStart;
+        if (elapsed >= 450 && fpsFrameCount >= 2) {
+          const rawFps = ((fpsFrameCount - 1) * 1000) / elapsed;
+          smoothedFps = smoothedFps === 0 ? rawFps : smoothedFps * 0.45 + rawFps * 0.55;
+          fpsFrameCount = 1;
+          fpsWindowStart = now;
+        }
+        if (showFpsRef.current && onFpsUpdateRef.current && now - lastFpsEmitAt >= 320) {
+          lastFpsEmitAt = now;
+          const estFps = smoothedFps > 0 ? smoothedFps : Math.min(60, 1000 / Math.max(1, frameMs));
+          onFpsUpdateRef.current({
+            fps: Math.max(1, Math.round(estFps)),
+            frameMs: Number(frameMs.toFixed(1)),
+            drawCalls: renderer.info.render.calls,
+            triangles: renderer.info.render.triangles,
+            idle: false,
+          });
+        }
+
+        const done = () => {
+          renderBusy = false;
+          if (disposed) return;
+          if (paintedWithCompleteScene && !readyNotified) {
+            readyNotified = true;
+            setLoadState({ ready: true, percent: 100, detail: '' });
+          }
+          if (renderDirty) {
+            requestRender();
+          }
+        };
+        if (isSoftwareGl) afterDraw(done);
+        else done();
+      });
+    };
+
+    const applyLightingLocal = (preset: LightingPreset) => {
+      const cfg = TERRAIN_LIGHTING[preset];
+      (scene.background as THREE.Color).setHex(cfg.skyHex);
+      fog.color.setHex(cfg.fogHex);
+      fog.density = cfg.fogDensity;
+      sunLight.color.setHex(cfg.sunColor);
+      sunLight.intensity = cfg.sunIntensity;
+      sunLight.position.set(cfg.sunPos[0], cfg.sunPos[1], cfg.sunPos[2]);
+      hemiLight.color.setHex(cfg.hemiSky);
+      hemiLight.groundColor.setHex(cfg.hemiGround);
+      hemiLight.intensity = cfg.hemiIntensity;
+      renderer.toneMappingExposure = cfg.exposure;
+      isNightActive = preset === 'night';
+      vehicleMats.setNightMode(isNightActive);
+      for (let i = 0; i < renderedTraffic.length; i++) {
+        renderedTraffic[i].headBeams.visible = isNightActive;
+      }
+      syncPlayerCar();
+      builtWorld.applyLighting(preset);
+      requestRender();
+    };
+
+    applyLightingLocal(lightingPreset);
+    // Paint frame 1 immediately with 3D DEM terrain before draping OSM roads & landmarks
+    requestRender();
+
+    const streamHandle = progressiveWorld.startStreaming({
+      onStageComplete: (progress) => {
+        if (disposed) return;
+        const pct = Math.min(96, 34 + Math.round(progress.percent * 0.62));
+        setLoadState({
+          ready: false,
+          percent: pct,
+          detail: progress.currentLabel,
+        });
+        requestRender();
+      },
+      onComplete: () => {
+        if (disposed) return;
+        if (!isSoftwareGl) {
+          renderer.compile(scene, camera);
+        }
+        streamCompleted = true;
+        setLoadState({ ready: false, percent: 99, detail: 'Finishing render' });
+        requestRender();
+      },
+    });
+
+    const onControlsStart = () => {
+      transitioning = false;
+    };
+    const onControlsChange = () => {
+      requestRender();
+    };
+    controls.addEventListener('start', onControlsStart);
+    controls.addEventListener('change', onControlsChange);
+
+    // Click-to-inspect real OSM road width & terrain elevation (ignores orbit drags)
+    const raycaster = new THREE.Raycaster();
+    const pointerNdc = new THREE.Vector2();
+    let downX = 0;
+    let downY = 0;
+
+    const onPointerDown = (e: PointerEvent) => {
+      downX = e.clientX;
+      downY = e.clientY;
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      if (Math.hypot(e.clientX - downX, e.clientY - downY) > 6) return;
+
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointerNdc, camera);
+
+      const hits = raycaster.intersectObject(builtWorld.terrainMesh, false);
+      if (hits.length === 0) {
+        markerGroup.visible = false;
+        onSelectRoadRef.current(null);
+        requestRender();
+        return;
+      }
+
+      const pt = hits[0].point;
+      const picked = builtWorld.pickRoadAt(pt.x, pt.z, 36);
+      if (picked) {
+        const markerY = worldModule.terrain.sampleHeightMeters(
+          picked.worldX,
+          picked.worldZ,
+          currentReliefScale,
+        );
+        markerGroup.position.set(picked.worldX, markerY, picked.worldZ);
+        markerGroup.visible = true;
+        onSelectRoadRef.current(picked);
+      } else {
+        markerGroup.visible = false;
+        onSelectRoadRef.current(null);
+      }
+      requestRender();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (!driveModeRef.current || !driveKeys.has(e.code)) return;
+      if (e.code === 'Space') e.preventDefault();
+      if (e.repeat || pressedKeys.has(e.code)) return;
+      const wasIdle = pressedKeys.size === 0 && !renderBusy;
+      pressedKeys.add(e.code);
+      if (wasIdle) lastFrameTime = performance.now();
+      requestRender();
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      pressedKeys.delete(e.code);
+      if (driveModeRef.current && (e.code === 'KeyS' || e.code === 'ArrowDown' || e.code === 'Space')) {
+        requestRender();
+      }
+    };
+    const onWindowBlur = () => {
+      pressedKeys.clear();
+      virtualKeys.clear();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onWindowBlur);
+
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointerup', onPointerUp);
+
+    const onResize = () => {
+      const w = Math.max(1, container.clientWidth);
+      const h = Math.max(1, container.clientHeight);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+      requestRender();
+    };
+    const resizeObserver = new ResizeObserver(onResize);
+    resizeObserver.observe(container);
+
+    actionsRef.current = {
+      flyToPreset: (presetId: string) => {
+        const preset = worldModule.descriptor.presets.find((p) => p.id === presetId);
+        if (!preset) return;
+        desiredCamPos.set(preset.position.x, preset.position.y, preset.position.z);
+        desiredTarget.set(preset.target.x, preset.target.y, preset.target.z);
+        transitioning = true;
+        lastFrameTime = performance.now();
+        requestRender();
+      },
+      applyLighting: applyLightingLocal,
+      setVerticalScale: (scale: number) => {
+        currentReliefScale = scale;
+        builtWorld.setVerticalScale(scale);
+        if (markerGroup.visible) {
+          markerGroup.position.y = worldModule.terrain.sampleHeightMeters(
+            markerGroup.position.x,
+            markerGroup.position.z,
+            scale,
+          );
+        }
+        const prevCarY = driveState.y;
+        const nextCarY = sampleRoadY(driveState.x, driveState.z);
+        driveState = { ...driveState, y: nextCarY };
+        syncPlayerCar();
+        if (driveModeRef.current) {
+          const dy = nextCarY - prevCarY;
+          camera.position.y += dy;
+          controls.target.y += dy;
+          controls.update();
+        }
+        if (trafficSim) {
+          trafficSim.step(0, worldModule.terrain, scale);
+          syncTrafficMeshes();
+        }
+        requestRender();
+      },
+      setRadiusRingVisible: (visible: boolean) => {
+        builtWorld.setRadiusRingVisible(visible);
+        requestRender();
+      },
+      enterDriveMode: () => {
+        driveState = createTerrainDriveSpawn(keralaLanes, worldModule.terrain, currentReliefScale);
+        playerCarRoot.visible = true;
+        controls.minDistance = 5.5;
+        camera.near = 0.35;
+        camera.updateProjectionMatrix();
+        syncPlayerCar();
+        const chase = computeChaseCamera(driveState);
+        camera.position.set(chase.position.x, chase.position.y, chase.position.z);
+        controls.target.set(chase.target.x, chase.target.y, chase.target.z);
+        transitioning = false;
+        controls.update();
+        lastFrameTime = performance.now();
+        requestRender();
+      },
+      setDriveModeVisible: (visible: boolean) => {
+        playerCarRoot.visible = visible;
+        controls.minDistance = visible ? 5.5 : 45;
+        camera.near = visible ? 0.35 : 2;
+        camera.updateProjectionMatrix();
+        if (!visible) {
+          virtualKeys.clear();
+          driveState = { ...driveState, speed: 0, braking: false };
+        }
+        syncPlayerCar();
+        requestRender();
+      },
+      setVirtualKey: (code: string, pressed: boolean) => {
+        if (pressed) {
+          if (virtualKeys.has(code)) return;
+          const wasIdle = !hasAnyDriveKey() && !renderBusy;
+          virtualKeys.add(code);
+          if (wasIdle) lastFrameTime = performance.now();
+          requestRender();
+        } else {
+          if (!virtualKeys.has(code)) return;
+          virtualKeys.delete(code);
+          requestRender();
+        }
+      },
+      clearVirtualKeys: () => {
+        if (virtualKeys.size === 0) return;
+        virtualKeys.clear();
+        requestRender();
+      },
+      setTrafficEnabled: (enabled: boolean) => {
+        if (enabled) {
+          ensureTrafficReady();
+          trafficGroup.visible = true;
+          lastFrameTime = performance.now();
+        } else {
+          trafficGroup.visible = false;
+        }
+        requestRender();
+      },
+      setVehicleModelMode: (mode: VehicleModelMode) => {
+        carGlbLibrary.setMode(mode);
+        vehicleFactory.setModelMode(mode);
+        playerCarWheels = collectWheels(playerCarRoot);
+        for (let i = 0; i < renderedTraffic.length; i++) {
+          renderedTraffic[i].wheels = collectWheels(renderedTraffic[i].root);
+        }
+        const tier = modeToGlbTier(mode);
+        onVehicleGlbStatusChangeRef.current?.(carGlbLibrary.getStatus(tier ?? undefined));
+        requestRender();
+
+        if (tier) {
+          onVehicleGlbStatusChangeRef.current?.({ ...carGlbLibrary.getStatus(tier), loading: true });
+          void carGlbLibrary.preloadTier(tier).then((status) => {
+            if (disposed || carGlbLibrary.getMode() !== mode) return;
+            vehicleFactory.refreshGlbInstances();
+            playerCarWheels = collectWheels(playerCarRoot);
+            for (let i = 0; i < renderedTraffic.length; i++) {
+              renderedTraffic[i].wheels = collectWheels(renderedTraffic[i].root);
+            }
+            onVehicleGlbStatusChangeRef.current?.(status);
+            requestRender();
+          });
+        }
+      },
+      refreshFpsLoop: () => {
+        fpsWindowStart = performance.now();
+        fpsFrameCount = 0;
+        lastFpsEmitAt = 0;
+        requestRender();
+      },
+    };
+
+    return () => {
+      disposed = true;
+      streamHandle.cancel();
+      actionsRef.current = null;
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
+      resizeObserver.disconnect();
+      controls.removeEventListener('start', onControlsStart);
+      controls.removeEventListener('change', onControlsChange);
+      controls.dispose();
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
+      headBeamMat.dispose();
+      headBeamTex.dispose();
+      brakeHaloMat.dispose();
+      brakeHaloTex.dispose();
+      carGlbLibrary.dispose();
+      vehiclePool.dispose();
+      vehicleMats.dispose();
+      vehicleTextures.dispose();
+      builtWorld.dispose();
+      pinRingGeo.dispose();
+      pinStemGeo.dispose();
+      pinOrbGeo.dispose();
+      pinMat.dispose();
+      envTarget.dispose();
+      renderer.dispose();
+      if (renderer.domElement.parentNode === container) {
+        container.removeChild(renderer.domElement);
+      }
+    };
+    // Intentionally mounted once per worldModule; reactive props synced via refs/effects below
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [worldModule]);
+
+  useEffect(() => {
+    actionsRef.current?.applyLighting(lightingPreset);
+  }, [lightingPreset]);
+
+  useEffect(() => {
+    actionsRef.current?.setVerticalScale(verticalScale);
+  }, [verticalScale]);
+
+  useEffect(() => {
+    actionsRef.current?.setRadiusRingVisible(showRadiusRing);
+  }, [showRadiusRing]);
+
+  useEffect(() => {
+    actionsRef.current?.setDriveModeVisible(driveMode);
+  }, [driveMode]);
+
+  useEffect(() => {
+    actionsRef.current?.setTrafficEnabled(trafficEnabled);
+  }, [trafficEnabled]);
+
+  useEffect(() => {
+    actionsRef.current?.setVehicleModelMode(vehicleModelMode);
+  }, [vehicleModelMode]);
+
+  useEffect(() => {
+    actionsRef.current?.refreshFpsLoop();
+  }, [showFps]);
+
+  const elevRange = `${worldModule.terrain.data.minElevationMeters}-${worldModule.terrain.data.maxElevationMeters}m`;
+
+  return (
+    <div
+      className="relative w-full h-full overflow-hidden"
+      data-testid="terrain-world-viewport"
+      data-world={worldModule.descriptor.id}
+      data-loading-state={loadState.ready ? 'ready' : 'loading'}
+      data-roads-count={worldModule.osmData.roads.length}
+      data-elevation-range={elevRange}
+      data-relief-scale={verticalScale}
+      data-lighting={lightingPreset}
+    >
+      <div ref={containerRef} className="w-full h-full" />
+      <SceneLoadingBadge
+        visible={!loadState.ready}
+        title={`Loading ${worldModule.descriptor.shortName} 3D`}
+        detail={loadState.detail}
+        percent={loadState.percent}
+      />
+    </div>
+  );
+});
